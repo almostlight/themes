@@ -1,0 +1,201 @@
+name: Build VSIX
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-vsix
+  cancel-in-progress: false
+
+env:
+  VSCE: '@vscode/vsce@3.9.2'
+  EXTENSION_ID: almostlight.navy-gold-theme
+  PUBLISHER: almostlight
+  # Azure DevOps organization the publishing PAT was created in, used only by
+  # the token check.
+  AZDO_ORG: almostlight
+
+jobs:
+  package:
+    name: Package Navy Gold theme
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: navy-gold/vscode-navy-gold
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Validate theme files
+        run: |
+          node -e '
+            const fs = require("fs");
+            for (const f of ["themes/navy-gold-dark-color-theme.json", "themes/navy-gold-light-color-theme.json"]) {
+              const theme = JSON.parse(fs.readFileSync(f, "utf8"));
+              if (!theme.colors || !theme.tokenColors) throw new Error(f + ": missing colors or tokenColors");
+              console.log(f, "ok,", Object.keys(theme.colors).length, "color keys");
+            }
+          '
+
+      - name: Resolve version
+        id: version
+        run: |
+          # The VSIX version is the build date, YYYY.M.D. Publishing to the
+          # Marketplace rejects a version that already exists, so when the
+          # published version is that date or newer (several pushes in one day),
+          # take the next patch instead and stay strictly increasing.
+          latest=$(npx --yes "$VSCE" show "$EXTENSION_ID" --json 2>/dev/null \
+            | node -p 'const d = JSON.parse(require("fs").readFileSync(0, "utf8")); d?.versions?.[0]?.version ?? ""' \
+            || true)
+
+          version=$(PUBLISHED="$latest" node -p '
+            const now = new Date();
+            const base = [now.getUTCFullYear(), now.getUTCMonth() + 1, now.getUTCDate()];
+            const published = (process.env.PUBLISHED || "").trim();
+            const parts = published ? published.split(".").map(Number) : [];
+            const released = parts.length === 3 && parts.every(Number.isInteger)
+              ? (parts[0] - base[0] || parts[1] - base[1] || parts[2] - base[2]) >= 0
+              : false;
+            (released ? [parts[0], parts[1], parts[2] + 1] : base).join(".");
+          ')
+
+          echo "published on Marketplace: ${latest:-<none>}"
+          echo "version: $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Package extension
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          echo "stamping version $VERSION"
+          npx --yes "$VSCE" package "$VERSION" --no-update-package-json
+
+      - name: Show artifact details
+        run: ls -l ./*.vsix && sha256sum ./*.vsix
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: navy-gold-theme-vsix
+          path: navy-gold/vscode-navy-gold/*.vsix
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish to latest release
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="Rolling build of Navy Gold theme extension from ${GITHUB_SHA}."
+
+          if [ "$(gh release view latest --json isImmutable --jq '.isImmutable' 2>/dev/null || echo false)" = "true" ]; then
+            echo "::error::Release 'latest' is immutable, so its assets cannot be replaced. Delete the release and tag, or disable immutable releases."
+            exit 1
+          fi
+
+          # Move the tag so the release's auto-generated source archives stay current.
+          git tag -f latest "$GITHUB_SHA"
+          git push --force origin refs/tags/latest
+
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest --title "Latest build" --notes "$notes" --latest
+          else
+            gh release create latest --verify-tag --title "Latest build" --notes "$notes" --latest
+          fi
+
+          # Upload first, then drop assets from older versions, so the release is never left empty.
+          gh release upload latest ./*.vsix --clobber
+          current=$(basename ./*.vsix)
+          stale=$(gh release view latest --json assets \
+            --jq '.assets[] | select(.name | endswith(".vsix")) | .name' | grep -v -x "$current" || true)
+          if [ -n "$stale" ]; then
+            echo "$stale" | while read -r asset; do
+              gh release delete-asset latest "$asset" --yes
+            done
+          fi
+
+          gh release view latest --json assets --jq '.assets[] | "\(.name) \(.size) bytes"'
+
+      # Explains a rejected publish before it happens: names the account the PAT
+      # belongs to and whether the Marketplace accepts it. The token is passed to
+      # curl on stdin and is never printed.
+      - name: Verify Marketplace token
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [ -z "${VSCE_PAT:-}" ]; then
+            echo "VSCE_PAT is not set; skipping the token check."
+            exit 0
+          fi
+
+          VSCE_PAT=$(printf '%s' "$VSCE_PAT" | tr -d '[:space:]')
+          export body="$RUNNER_TEMP/body"
+
+          call() {
+            printf 'user = ":%s"\n' "$VSCE_PAT" \
+              | curl -sS -K - -o "$body" -w '%{http_code}' --max-time 20 "$1" 2>/dev/null || true
+          }
+
+          # 200 with an identity means the token is live; 401 means it is dead,
+          # revoked, or typed wrong.
+          token_code=$(call "https://dev.azure.com/$AZDO_ORG/_apis/connectionData?api-version=7.1-preview.1")
+          if [ "$token_code" = "200" ]; then
+            node -p 'const d = JSON.parse(require("fs").readFileSync(process.env.body, "utf8")); "the token belongs to: " + (d.authenticatedUser?.providerDisplayName ?? "<unknown>")' \
+              || echo "could not read the identity out of the response"
+          else
+            echo "::error::Azure DevOps does not accept the stored token (HTTP $token_code). It is expired, revoked, or mistyped. Create a new PAT and update the VSCE_PAT secret."
+            exit 1
+          fi
+
+          # The Marketplace answers 401 to a token it will not accept and 302 to
+          # one it never saw, which is how a missing Marketplace scope shows up.
+          market_code=$(call "https://marketplace.visualstudio.com/_apis/gallery/publishers/$PUBLISHER?api-version=7.2-preview.1")
+          echo "Marketplace answered $market_code for the token"
+          case "$market_code" in
+            200) echo "the Marketplace accepts the token" ;;
+            401)
+              echo "::warning::The token is valid for Azure DevOps but the Marketplace rejects it. Recreate it with the organization selector on \"All accessible organizations\" and the scope Marketplace -> Manage."
+              ;;
+            *)
+              echo "::warning::Unexpected answer $market_code; the publish step reports the real error."
+              ;;
+          esac
+
+      # Requires a Marketplace Personal Access Token (Azure DevOps -> User
+      # settings -> Personal access tokens, scope "Marketplace: Manage") stored
+      # as the repository secret VSCE_PAT. Publishing is skipped, not failed,
+      # while that secret is absent.
+      - name: Publish to Visual Studio Marketplace
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [ -z "${VSCE_PAT:-}" ]; then
+            echo "::warning::VSCE_PAT is not set, so the Marketplace publish was skipped. Add a Marketplace PAT as the repository secret VSCE_PAT to publish automatically."
+            echo "Skipped the Marketplace publish: the VSCE_PAT secret is not set." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # A PAT pasted into the secret field can carry a trailing newline or
+          # space, which the gallery rejects with a bare 401.
+          VSCE_PAT=$(printf '%s' "$VSCE_PAT" | tr -d '[:space:]')
+          export VSCE_PAT
+
+          if ! npx --yes "$VSCE" publish --packagePath ./*.vsix; then
+            cat <<'HINT'
+          ::error::The Marketplace rejected the credentials. Check the PAT stored as VSCE_PAT:
+            1. Organization selector must be "All accessible organizations", not a single org.
+            2. Scope must be Marketplace -> Manage (or Full access).
+            3. The token's owner must be the account that owns the publisher, with at least Basic access.
+            4. An expired or re-created token must be stored again in the secret.
+          HINT
+            exit 1
+          fi
+
+          echo "Published $(basename ./*.vsix) to https://marketplace.visualstudio.com/items?itemName=$EXTENSION_ID" >> "$GITHUB_STEP_SUMMARY"

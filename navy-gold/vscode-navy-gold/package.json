@@ -1,0 +1,39 @@
+{
+  "name": "navy-gold-theme",
+  "displayName": "Navy Gold",
+  "description": "Dark and light color themes in a navy-and-gold palette",
+  "version": "2.1.0",
+  "publisher": "almostlight",
+  "engines": {
+    "vscode": "^1.60.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/almostlight/themes.git",
+    "directory": "navy-gold/vscode-navy-gold"
+  },
+  "categories": [
+    "Themes"
+  ],
+  "keywords": [
+    "theme",
+    "dark",
+    "light",
+    "navy",
+    "gold"
+  ],
+  "contributes": {
+    "themes": [
+      {
+        "label": "Navy Gold Dark",
+        "uiTheme": "vs-dark",
+        "path": "./themes/navy-gold-dark-color-theme.json"
+      },
+      {
+        "label": "Navy Gold Light",
+        "uiTheme": "vs",
+        "path": "./themes/navy-gold-light-color-theme.json"
+      }
+    ]
+  }
+}
