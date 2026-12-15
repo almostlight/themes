@@ -20,8 +20,54 @@ env:
   AZDO_ORG: almostlight
 
 jobs:
+  changes:
+    name: Check extension sources
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Everything below is skipped unless this step reports a change, so the
+      # VSIX is only built and pushed when the extension sources themselves move.
+      - name: Diff navy-gold/vscode-navy-gold
+        id: diff
+        env:
+          BASE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+          SOURCES: navy-gold/vscode-navy-gold
+        run: |
+          # A manual run is a deliberate rebuild, so it always packages.
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "manual dispatch: packaging regardless of the diff"
+            changed=true
+          else
+            base="$BASE"
+            if [ -z "$base" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              # A new branch or a force-push before the build derives no usable
+              # base, so fall back to the previous commit.
+              base=$(git rev-parse -q --verify "${SHA}^" || true)
+            fi
+
+            if [ -z "$base" ]; then
+              echo "no base commit to compare against: packaging"
+              changed=true
+            elif git diff --quiet "$base" "$SHA" -- "$SOURCES"; then
+              echo "no changes under $SOURCES between $base and $SHA: skipping the build"
+              changed=false
+            else
+              git diff --name-status "$base" "$SHA" -- "$SOURCES"
+              changed=true
+            fi
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
   package:
     name: Package Navy Gold theme
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
